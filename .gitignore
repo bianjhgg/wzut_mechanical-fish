@@ -1,0 +1,23 @@
+# ---- OS junk ----
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- Keil build intermediates ----
+*.o
+*.d
+*.crf
+*.dep
+*.lnp
+*.lst
+*.map
+*.axf
+*.uvguix.*
+*.uvguix_*
+*.bak
+*.Bak
+# exclude everything inside any OBJ dir, but keep the compiled firmware
+**/OBJ/*
+!**/OBJ/*.hex
+Debug/
+DebugConfig/

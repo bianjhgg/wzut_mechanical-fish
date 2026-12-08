@@ -1,0 +1,407 @@
+import sensor, time, pyb, math
+from pyb import Pin
+
+# ==================== 1. 传感器初始化（曝光/白平衡/增益全部先关掉）====================
+sensor.reset()
+sensor.set_pixformat(sensor.RGB565)
+sensor.set_framesize(sensor.QQVGA)
+
+sensor.set_auto_gain(False)
+sensor.set_auto_whitebal(False)
+sensor.set_auto_exposure(False, exposure_us=18000)   # 曝光时间，单位微秒，可调
+
+sensor.skip_frames(time=2000)
+
+# ==================== 2. 外设初始化 ====================
+s1 = pyb.Servo(1)
+
+p_led = Pin('P8', Pin.OUT_PP)     # 断裂点灯，按实际接线改引脚
+p_led.low()
+
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+# ★ 移植：串口（P1 TX → HC-15 → STM32 基站）
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+p1 = pyb.UART(1, 9600)
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+
+# ==================== 3. 阈值/参数 ====================
+last_servo_time = 0
+SERVO_MOVE_INTERVAL = 160
+
+# ★ 全图二值化阈值（巡线和断口共用这一张图，只二值化一次）
+#   LAB 的 L：0~100，不是 0~255
+LINE_L_MIN = 90
+LINE_L_MAX = 100
+
+# 扫线参数
+SCAN_STEP    = 8
+SCAN_MIN_PTS = 2
+SCAN_TH      = 140
+
+# 断裂检测参数
+GAP_AREA_MIN   = 60
+GAP_RADIUS     = 10
+BLOB_MIN_PIX   = 64
+DEBUG_SHOW_REJECTED = True
+
+# ★ 红色区域要排除（红色的缝不算断口）
+#   流程：剥离 A 通道 → 对比度增强 → 按 A 二值化 → 膨胀 → 数像素
+#   GAP_A_MIN       : A 通道阈值，A >= 它就当"红像素"（0 中性，正数偏红）
+#   GAP_RED_MIN_PIX : 膨胀后红像素个数 > 它就判定为红（严格大于，填 5 = 6 个起）
+#   RED_DILATE_SIZE : 红色二值图的膨胀核（1 = 3x3，2 = 5x5）
+#   GAP_EXCLUDE_RED : True = 判定为红就排除；False = 不排除
+GAP_A_MIN           = 4
+GAP_RED_MIN_PIX     = 40
+RED_DILATE_SIZE     = 2
+GAP_EXCLUDE_RED     = True
+
+# 舵机
+#   SERVO_TRIM  : 机械中位补偿，直接加在两个摆角上（补偿装配偏角）
+#   P_BIAS      : 巡线偏置，加在 output 上（修正"直行时总往一侧跑"）
+#   ★ 两者都会平移摆尾中心，区别只是 P_BIAS 会被 ±OUTPUT_LIMIT 夹、SERVO_TRIM 不会
+SERVO_TRIM = -45
+P_BIAS     = -15
+OUTPUT_LIMIT = 50
+
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+# ★ 断裂点灯：加「去重冷却」
+# ★   LED_ON_MS       : 每次亮多久（毫秒）
+# ★   LED_COOLDOWN_MS : 两次「认定成新黑点」之间至少隔多久（毫秒）
+# ★   ★ LED 亮起的同时也向串口发一次
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+LED_ON_MS        = 200          # 每次亮 200 ms
+LED_COOLDOWN_MS  = 2000         # 两次认定之间的最小间隔
+
+led_last_on   = 0               # 上次亮灯时刻
+led_active    = False           # 灯是不是还亮着
+gap_last_time = 0               # 上次「认定新黑点」的时刻
+gap_seen      = False           # 是否已经认定过至少一次
+gap_count     = 0               # 一共认定了几个黑点
+
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+# ★ 移植：串口发送状态（和旧的色块逻辑完全一致）
+# ★   SEND_COOLDOWN : 两次上报最小间隔（ms）
+# ★   SEND_MAX      : 最多报 8 个点，报满后固定发 "8"
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+SEND_COOLDOWN = 1000            # 1000 ms
+SEND_MAX      = 8               # 最多 8 个点
+last_send_time = 0              # 上次发送时刻
+detect_count   = 0              # 已发送的序号
+# ★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★★
+
+# ==================== 4. 全图二值化（只做一次） ====================
+def make_binary(img, l_min, l_max):
+    g = img.copy()
+    g.binary([(l_min, l_max, -128, 127, -128, 127)])
+    g.to_grayscale()
+    return g
+
+
+# ==================== 5. 扫线 ====================
+def scan_line_points(g, step):
+    w = g.width()
+    h = g.height()
+    pts = []
+    y = h - 1
+    while y >= 0:
+        left = -1
+        right = -1
+        for x in range(w):
+            if g.get_pixel(x, y) > 128:
+                if left < 0:
+                    left = x
+                right = x
+        if left >= 0:
+            width_run = right - left + 1
+            if width_run <= SCAN_TH:
+                pts.append(((left + right) >> 1, y))
+        y -= step
+    return pts
+
+
+def scan_line_error(img, g, step):
+    """直接吃外面二值化好的 g，不再自己二值化。"""
+    pts = scan_line_points(g, step)
+    if len(pts) < SCAN_MIN_PTS:
+        return False, 0.0, 0.0, pts
+
+    bottom_x, bottom_y = pts[0]
+    top_x, top_y = pts[-1]
+
+    rho_err = bottom_x - img.width() / 2
+
+    dy = bottom_y - top_y
+    if dy <= 0:
+        theta_err = 0.0
+    else:
+        theta_err = math.degrees(math.atan2(top_x - bottom_x, dy))
+
+    return True, rho_err, theta_err, pts
+
+
+# ==================== 6. 舵机 ====================
+def Servomove(output):
+    if output > OUTPUT_LIMIT:
+        output = OUTPUT_LIMIT
+    elif output < -OUTPUT_LIMIT:
+        output = -OUTPUT_LIMIT
+
+    lo = -40 + output + SERVO_TRIM
+    hi = 30 + output + SERVO_TRIM
+    if lo < -90:
+        lo = -90
+    elif lo > 90:
+        lo = 90
+    if hi < -90:
+        hi = -90
+    elif hi > 90:
+        hi = 90
+
+    s1.angle(int(lo))
+    time.sleep_ms(80)
+    s1.angle(int(hi))
+    time.sleep_ms(80)
+
+
+# ==================== 7. 断裂点灯 + 串口上报 ====================
+def led_trigger():
+    """点亮 LED，LED_ON_MS 后由 led_update 熄灭"""
+    global led_last_on, led_active
+    p_led.high()
+    led_last_on = time.ticks_ms()
+    led_active = True
+
+
+def led_update(current_time):
+    """到时间就把灯灭掉"""
+    global led_active
+    if led_active and time.ticks_diff(current_time, led_last_on) >= LED_ON_MS:
+        p_led.low()
+        led_active = False
+
+
+def uart_send():
+    """向 STM32 发检测序号"""
+    global last_send_time, detect_count
+    now = time.ticks_ms()
+
+    if time.ticks_diff(now, last_send_time) >= SEND_COOLDOWN:
+        last_send_time = now
+        detect_count = detect_count + 1
+        if detect_count > SEND_MAX:
+            detect_count = SEND_MAX
+        p1.write(str(detect_count).encode('UTF-8'))
+
+
+def gap_register():
+    """检测到断裂 → 判断算不算「新黑点」
+       返回 True = 认定为新黑点（已亮灯 + 已发串口）
+       返回 False = 距上次太近，当同一个点，不重复亮
+    """
+    global gap_last_time, gap_seen, gap_count
+    now = time.ticks_ms()
+
+    if gap_seen and time.ticks_diff(now, gap_last_time) < LED_COOLDOWN_MS:
+        return False                     # 冷却期内 → 同一个点，忽略
+
+    gap_last_time = now
+    gap_seen = True
+    gap_count = gap_count + 1
+    led_trigger()                        # ★ LED 亮起
+    uart_send()                          # ★ 同时发串口
+    return True
+
+
+# ==================== 8. 断裂检测（复用巡线的二值图） ====================
+def detect_gap(g, img, raw):
+    """g 是外面已经二值化好的灰度图（0/255），img 用来画标注和看红色，
+    raw 是画任何东西之前的干净原始帧（红色检测要用它，不能用画过标注的 img）。
+
+    流程和 ppp.py 一样，只是第 ①②③ 步的“模糊 + 二值化”合并到了外面：
+      ① 开运算去噪
+      ② 找两块最大亮区
+      ③ 两块之间的梯形 = 缝 → 面积判定
+      ④ 红色排除
+    """
+    # ---------------- ① 开运算去噪 ----------------
+    # ppp.py: cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5,5)))
+    g.open(1)
+
+    # ---------------- ② 找轮廓 ----------------
+    # ppp.py: cv2.findContours + [c for c in contours if cv2.contourArea(c) > 500]
+    # OpenMV 没有 findContours，用 find_blobs 的像素数等价代替
+    blobs = g.find_blobs([(128, 255)],
+                         pixels_threshold=BLOB_MIN_PIX,
+                         area_threshold=BLOB_MIN_PIX,
+                         merge=False)
+
+    # ppp.py: if len(valid_contours) >= 2
+    if not blobs or len(blobs) < 2:
+        return None
+
+    # ---------------- ③ 取面积最大的两个 ----------------
+    # ppp.py: sorted(valid_contours, key=cv2.contourArea, reverse=True)[:2]
+    blobs = sorted(blobs, key=lambda b: b.pixels(), reverse=True)
+    b1, b2 = blobs[0], blobs[1]
+
+    # ---------------- ④ 按重心 cy 分上下 ----------------
+    # ppp.py: M1["m01"]/M1["m00"] 算 cy，小的当 top
+    if b1.cy() < b2.cy():
+        top_b, bottom_b = b1, b2
+    else:
+        top_b, bottom_b = b2, b1
+
+    tx, ty, tw, th = top_b.rect()
+    bx, by, bw, bh = bottom_b.rect()
+
+    # ---------------- ⑤ 上下边界 ----------------
+    # ppp.py 取的是"上块底部若干像素内的轮廓点"和"下块顶部若干像素内的点"；
+    # OpenMV 拿不到轮廓点，这里直接退化成"上块的底边 / 下块的顶边"两条水平线。
+    top_y    = ty + th - 1          # 上块的底边
+    bottom_y = by                   # 下块的顶边
+
+    if bottom_y <= top_y:
+        return None                 # 两块重叠，没有缺口
+
+    # ---------------- ⑥ 拼多边形 ----------------
+    # ppp.py: polygon_pts = np.vstack((top_bottom_pts, bottom_top_pts[::-1]))
+    # OpenMV 拿不到真实轮廓点，用两块的外接矩形构造等价梯形
+    poly = [(tx, top_y),
+            (tx + tw, top_y),
+            (bx + bw, bottom_y),
+            (bx, bottom_y)]
+
+    # ---------------- ⑦ shoelace 求面积 ----------------
+    # ppp.py: gap_area = cv2.contourArea(polygon_pts)
+    area = 0
+    n = len(poly)
+    for i in range(n):
+        xa, ya = poly[i]
+        xb, yb = poly[(i + 1) % n]
+        area += xa * yb - xb * ya
+    area = abs(area) // 2
+
+    # ---------------- ⑧ 质心 ----------------
+    cx = sum(p[0] for p in poly) // n
+    cy = sum(p[1] for p in poly) // n
+
+    # ---------------- ⑨ 面积判定 ----------------
+    is_gap = (area >= GAP_AREA_MIN)
+
+    # ---------------- ⑩ 红色排除 ----------------
+    # 缝里"够红"的像素个数 > 阈值 → 这是红色标记，不是断口
+    if is_gap:
+        gx0 = min(tx, bx)
+        gx1 = max(tx + tw, bx + bw)
+        if gx0 < 0:
+            gx0 = 0
+        if gx1 > img.width():
+            gx1 = img.width()
+        gy1 = bottom_y
+        if gy1 > img.height():
+            gy1 = img.height()
+
+        roi_w = gx1 - gx0
+        roi_h = gy1 - top_y
+        if roi_w > 0 and roi_h > 0:
+            gap_roi = (gx0, top_y, roi_w, roi_h)
+
+            # ① 剥离 A 通道前先做对比度增强：红色更红、背景更淡
+            m = raw.copy()
+            m.histeq(adaptive=True, clip_limit=3)
+
+            # ② 只按 A 二值化：L 全开(0~100)、B 全开(-128~127)，只卡 A
+            m.binary([(0, 100, GAP_A_MIN, 127, -128, 127)])
+            m.to_grayscale()
+
+            # ③ 膨胀：把零散的红点连成片，避免几个孤立噪点就判红
+            m.dilate(RED_DILATE_SIZE)
+
+            red_pix = 0
+            for rb in m.find_blobs([(128, 255)], roi=gap_roi,
+                                   pixels_threshold=1, area_threshold=1,
+                                   x_stride=1, y_stride=1, merge=True):
+                red_pix += rb.pixels()
+
+            if GAP_EXCLUDE_RED and red_pix > GAP_RED_MIN_PIX:
+                return None         # 红色的缝 → 排除，不当断口
+
+    # ---------------- ⑪ 绘制 ----------------
+    if is_gap:
+        gap_register()         # ★ 认定新黑点：亮灯 + 发串口
+
+        for i in range(n):
+            img.draw_line(poly[i][0], poly[i][1],
+                          poly[(i + 1) % n][0], poly[(i + 1) % n][1],
+                          color=(255, 0, 0), thickness=2)
+        img.draw_circle(cx, cy, GAP_RADIUS, color=(0, 255, 0), thickness=2)
+        img.draw_circle(cx, cy, 3, color=(255, 0, 0), thickness=2)
+        img.draw_cross(cx, cy, color=(255, 255, 0), size=7)
+        img.draw_string(2, 2,
+                        "C(%d,%d) R=%d A=%d" % (cx, cy, GAP_RADIUS, area),
+                        color=(0, 255, 0), scale=1)
+    elif DEBUG_SHOW_REJECTED:
+        for i in range(n):
+            img.draw_line(poly[i][0], poly[i][1],
+                          poly[(i + 1) % n][0], poly[(i + 1) % n][1],
+                          color=(128, 128, 128), thickness=1)
+        img.draw_string(2, 2,
+                        "A=%d < %d" % (area, GAP_AREA_MIN),
+                        color=(200, 200, 200), scale=1)
+
+    return (cx, cy, area, is_gap)
+
+
+# ==================== 9. 主检测流程 ====================
+def combined_tracking():
+    global last_servo_time
+    current_time = time.ticks_ms()
+    img = sensor.snapshot()
+
+    # ★ 原始帧：在任何 draw_* 之前先留一份，红色检测要用它
+    raw = img.copy()
+
+    # ★ 全图只二值化这一次，巡线和断口共用
+    g = make_binary(img, LINE_L_MIN, LINE_L_MAX)
+
+    # ---------------- 巡线 ----------------
+    line_detected, rho_err, theta_err, scan_pts = scan_line_error(img, g, SCAN_STEP)
+
+    if line_detected:
+        output = 0.5 * (rho_err + theta_err) + P_BIAS
+        if time.ticks_diff(current_time, last_servo_time) >= SERVO_MOVE_INTERVAL:
+            Servomove(output)
+            last_servo_time = current_time
+
+        for (px, py) in scan_pts:
+            img.draw_cross(px, py, color=(255, 0, 0), size=2)
+        if len(scan_pts) >= 2:
+            img.draw_line(scan_pts[-1][0], scan_pts[-1][1],
+                          scan_pts[0][0], scan_pts[0][1],
+                          color=(255, 0, 0), thickness=1)
+
+    # ---------------- 断裂处检测（复用上面那张二值图，拷一份做开运算） ----------------
+    g_gap = g.copy()
+    gap_result = detect_gap(g_gap, img, raw)
+    gap_detected = False
+    if gap_result is not None:
+        cx, cy, area, is_gap = gap_result
+        gap_detected = is_gap
+
+    # 定时熄灭
+    led_update(current_time)
+
+    # 伺服回中
+    if not line_detected and time.ticks_diff(current_time, last_servo_time) >= SERVO_MOVE_INTERVAL:
+        s1.angle(70)
+        time.sleep_ms(80)
+        s1.angle(90)
+        time.sleep_ms(80)
+        last_servo_time = current_time
+
+    return line_detected, gap_detected
+
+
+# ==================== 10. 主循环 ====================
+while True:
+    combined_tracking()
